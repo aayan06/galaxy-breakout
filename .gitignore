@@ -1,0 +1,21 @@
+# Unity generated
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Bb]uild/
+[Bb]uilds/
+
+# IDE / project files
+*.csproj
+*.sln
+*.slnx
+.vs/
+.idea/
+*.pidb
+*.booproj
+
+# OS / archives
+.DS_Store
+*.zip
