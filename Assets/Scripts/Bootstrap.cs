@@ -1,11 +1,11 @@
 // ============================================================================
-// Bootstrap.cs - Entry point for the neon Centipede prototype.
-// Builds the whole game at runtime after any scene loads: camera (perspective,
-// chase cam), black floor with a thin playfield outline, sparse starfield,
-// mushrooms, centipede (+ spider) and player.
-// Owns game state (score, lives, waves, game over), OnGUI HUD, R-to-restart,
-// camera shake, line-shard explosions, procedural retro SFX and shared neon
-// helpers (core + additive halo LineRenderers, unlit materials).
+// Bootstrap.cs - Entry point for GALAXY BREAKOUT (forward-flying asteroid belt
+// shooter). Builds everything at runtime after any scene loads: chase camera,
+// streaking starfield, scrolling lane markers, asteroids, rock trains, player.
+// Owns game state (start screen, score, lives, waves, game over), the forward
+// scroll speed and the per-wave DISTANCE bar + exit gate, OnGUI HUD, restart,
+// camera shake/FOV kick, explosion FX (shards, shockwave, flash, arcs),
+// procedural retro SFX and shared neon helpers (core + additive halo lines).
 // ============================================================================
 using System.Collections.Generic;
 using UnityEngine;
@@ -14,7 +14,6 @@ public class Bootstrap : MonoBehaviour
 {
     public const int Cols = 30, Rows = 32, PlayerRows = 8;
     public static readonly Vector3 FieldScale = new Vector3(1.2f, 1.4f, 1.2f); // wider + deeper arena
-    const float BaseTick = 0.065f;
 
     public enum State { Start, Playing, GameOver, Win }
     public enum Snd { Shoot, Hit, Boom }
@@ -22,11 +21,19 @@ public class Bootstrap : MonoBehaviour
     public static Bootstrap I;
     public State state;
     public int score, lives, wave;
-    public float tick;
+    public float scroll; // forward speed: everything in the world moves toward the ship at this rate (units/s)
     public Transform root;
     public Player player;
-    public Centipede centipede;
-    public Mushrooms mushrooms;
+    public RockTrains trains;
+    public Asteroids rocks;
+
+    float progress;           // 0..1 distance through the current wave
+    bool gateSpawned;
+    float flashA;             // white screen flash
+    readonly List<Transform> movers = new List<Transform>(); // scrolling one-offs (exit gates)
+    readonly List<Transform> lanes = new List<Transform>();  // scrolling lane dashes (wrap around)
+    class Star { public Vector3 p; public LineRenderer lr; public Color c; }
+    readonly List<Star> stars = new List<Star>();
 
     static Material lineMat, addMat;
     static readonly Dictionary<Color, Material> solidMats = new Dictionary<Color, Material>();
@@ -97,84 +104,106 @@ public class Bootstrap : MonoBehaviour
         RenderSettings.fog = false;
     }
 
-    static int SegmentsForWave(int w) => Mathf.Min(16 + 4 * (w - 1), 48);
-    static int MushroomsForWave(int w) => Mathf.Max(25 - 4 * (w - 1), 8);
-    static float TickForWave(int w) => Mathf.Max(0.035f, BaseTick * 0.8f * Mathf.Pow(0.9f, w - 1)); // 25% faster on wave 1, +10%/wave
+    static float ScrollForWave(int w) => Mathf.Min(6f + 1.1f * (w - 1), 16f);
+    static float WaveDistance(int w) => 280f + 30f * (w - 1); // units to the exit gate (~45s on wave 1)
 
     void BuildGame()
     {
         score = 0;
-        lives = 2;
+        lives = 3;
         wave = 1;
-        tick = TickForWave(wave);
+        scroll = ScrollForWave(wave);
+        progress = 0f;
+        gateSpawned = false;
         state = State.Playing;
         shards.Clear();
+        movers.Clear();
+        lanes.Clear();
         shake = 0f;
         startTime = waveBannerTime = Time.time;
         root = new GameObject("Game").transform;
         root.localScale = FieldScale;
-        BuildBoundary();
+        BuildLanes();
 
-        mushrooms = new GameObject("Mushrooms").AddComponent<Mushrooms>();
-        mushrooms.transform.SetParent(root, false);
-        mushrooms.Build(MushroomsForWave(wave));
+        rocks = new GameObject("Asteroids").AddComponent<Asteroids>();
+        rocks.transform.SetParent(root, false);
 
-        centipede = new GameObject("Centipede").AddComponent<Centipede>();
-        centipede.transform.SetParent(root, false);
-        centipede.Build(SegmentsForWave(wave));
+        trains = new GameObject("RockTrains").AddComponent<RockTrains>();
+        trains.transform.SetParent(root, false);
 
         player = new GameObject("Player").AddComponent<Player>();
         player.transform.SetParent(root, false);
         player.Build();
     }
 
-    // Minimal playfield on a black floor: thin dim blue-white outline + thin magenta player-zone line.
-    void BuildBoundary()
+    // Thin dashed lane markers along both edges of the belt; they scroll toward the ship (nothing is static).
+    void BuildLanes()
     {
-        var g = new GameObject("Boundary").transform;
+        var g = new GameObject("Lanes").transform;
         g.SetParent(root, false);
-        const float z = 0.5f;
-        float x0 = -0.5f, x1 = Cols - 0.5f, y0 = -0.5f, y1 = Rows - 0.5f;
-        Wire(g, new[] { V(x0, y0, z), V(x0, y1, z), V(x1, y1, z), V(x1, y0, z) }, new Color(0.5f, 0.65f, 1f, 0.55f), 0.03f, true, false);
-        Wire(g, new[] { V(x0, PlayerRows - 0.5f, z), V(x1, PlayerRows - 0.5f, z) }, new Color(1f, 0.2f, 0.85f, 0.85f), 0.025f, false, false);
+        foreach (float x in new[] { -0.8f, Cols - 0.2f })
+            for (float y = -8f; y < LaneSpan - 8f; y += 3f)
+            {
+                var d = Wire(g, new[] { V(0f, -0.6f, 0f), V(0f, 0.6f, 0f) }, new Color(0.35f, 0.55f, 1f, 0.6f), 0.03f, false, false);
+                d.transform.localPosition = V(x, y, 0.3f);
+                lanes.Add(d.transform);
+            }
+    }
+    const float LaneSpan = 48f;
+
+    // Exit gate: a big neon ring the ship flies through as the DISTANCE bar fills.
+    void BuildGate(float y)
+    {
+        var g = new GameObject("ExitGate").transform;
+        g.SetParent(root, false);
+        g.localPosition = V((Cols - 1) * 0.5f, y, 0f);
+        Wire(g, Ring(40, Cols * 0.5f + 1.5f, 7f, Vector3.zero, 1), new Color(0.5f, 0.85f, 1f), 0.12f, true);
+        Wire(g, Ring(36, Cols * 0.5f, 6f, Vector3.zero, 1), new Color(0.85f, 0.95f, 1f), 0.06f, true);
+        movers.Add(g);
     }
 
+    // Streaking starfield (persistent, also on the start screen): stars rush toward the camera,
+    // faster each wave; streak length grows with speed.
     void BuildStars()
     {
-        var go = new GameObject("Stars"); // persistent, world space
-        cam.transform.SetPositionAndRotation(camBase, camRot);
-        const int n = 45;
-        var verts = new Vector3[n * 4];
-        var cols = new Color[n * 4];
-        var tris = new int[n * 6];
-        Vector3 r = cam.transform.right, u = cam.transform.up;
-        for (int i = 0; i < n; i++)
+        var go = new GameObject("Stars").transform;
+        go.localScale = FieldScale; // same units as the arena
+        for (int i = 0; i < 90; i++)
         {
-            Vector3 c = cam.ViewportToWorldPoint(new Vector3(Random.value, Random.Range(0.86f, 1f), Random.Range(150f, 260f)));
-            float s = Random.Range(0.06f, 0.15f);
-            float b = Random.Range(0.15f, 0.4f);
-            Color col = Random.value < 0.5f ? new Color(b, b, b, 1f) : new Color(b * 0.75f, b * 0.85f, b, 1f); // white / pale blue
-            verts[i * 4 + 0] = c + (-r - u) * s;
-            verts[i * 4 + 1] = c + (-r + u) * s;
-            verts[i * 4 + 2] = c + (r + u) * s;
-            verts[i * 4 + 3] = c + (r - u) * s;
-            for (int k = 0; k < 4; k++) cols[i * 4 + k] = col;
-            tris[i * 6 + 0] = i * 4; tris[i * 6 + 1] = i * 4 + 1; tris[i * 6 + 2] = i * 4 + 2;
-            tris[i * 6 + 3] = i * 4; tris[i * 6 + 4] = i * 4 + 2; tris[i * 6 + 5] = i * 4 + 3;
+            float b = Random.Range(0.25f, 0.7f);
+            Color c = Random.value < 0.5f ? new Color(b, b, b, 1f) : new Color(b * 0.75f, b * 0.85f, b, 1f); // white / pale blue
+            var w = Wire(go, new[] { Vector3.zero, Vector3.up }, c, 0.04f, false, false);
+            stars.Add(new Star { p = RandomStar(Random.Range(-10f, 160f)), lr = w.GetComponent<LineRenderer>(), c = c });
         }
-        var mesh = new Mesh { vertices = verts, colors = cols, triangles = tris };
-        go.AddComponent<MeshFilter>().sharedMesh = mesh;
-        var mr = go.AddComponent<MeshRenderer>();
-        mr.sharedMaterial = LineMat;
-        mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+    }
+
+    static Vector3 RandomStar(float y)
+    {
+        float z = Random.value < 0.7f ? Random.Range(-35f, -3f) : Random.Range(3f, 15f); // above / below the play plane
+        return V(Random.Range(-45f, Cols + 45f), y, z);
+    }
+
+    void UpdateStars(float speed)
+    {
+        float len = Mathf.Clamp(speed * 0.08f, 0.3f, 4f);
+        foreach (var st in stars)
+        {
+            st.p.y -= speed * Time.deltaTime;
+            if (st.p.y < -12f) st.p = RandomStar(160f);
+            st.lr.SetPosition(0, st.p);
+            st.lr.SetPosition(1, st.p + V(0f, len, 0f));
+            st.lr.startColor = st.c;
+            st.lr.endColor = new Color(st.c.r, st.c.g, st.c.b, 0f); // fading tail
+        }
     }
 
     void Update()
     {
         if (state == State.Start)
         {
+            UpdateStars(12f); // gentle drift behind the title
             if (Input.GetKeyDown(KeyCode.Space)) BuildGame(); // begin wave 1
-            return; // paused: no camera motion, timers or sounds
+            return; // nothing else runs until Space
         }
         if (state == State.GameOver && (Input.GetKeyDown(KeyCode.R) || Input.GetKeyDown(KeyCode.Space)))
         {
@@ -196,8 +225,40 @@ public class Bootstrap : MonoBehaviour
         cam.transform.position = camBase + new Vector3(camX, 0f, 0f) + bob + Random.insideUnitSphere * shake * 0.4f;
         cam.transform.rotation = camRot * Quaternion.Euler(Mathf.Sin(ct * 0.7f) * 0.3f, Mathf.Sin(ct * 0.5f) * 0.4f, camRoll);
 
-        // explosion shards
         float dt = Time.deltaTime;
+        flashA = Mathf.MoveTowards(flashA, 0f, dt * 2.5f);
+        bool playing = state == State.Playing;
+        float flow = playing ? scroll : 0f;
+        UpdateStars(playing ? scroll * 3.5f : 4f);
+
+        if (playing)
+        {
+            // distance to the exit gate; the gate appears ahead and arrives as the bar fills
+            float dist = WaveDistance(wave);
+            progress += scroll * dt / dist;
+            if (!gateSpawned && progress >= 0.9f)
+            {
+                gateSpawned = true;
+                BuildGate((player != null ? player.transform.localPosition.y : 1f) + (1f - progress) * dist);
+            }
+            if (progress >= 1f) Win();
+        }
+        // everything scrolls toward the ship
+        foreach (var ln in lanes)
+        {
+            Vector3 lp = ln.localPosition;
+            lp.y -= flow * dt;
+            if (lp.y < -8f) lp.y += LaneSpan;
+            ln.localPosition = lp;
+        }
+        for (int i = movers.Count - 1; i >= 0; i--)
+        {
+            if (movers[i] == null) { movers.RemoveAt(i); continue; }
+            movers[i].localPosition += Vector3.down * flow * dt;
+            if (movers[i].localPosition.y < -10f) { Destroy(movers[i].gameObject); movers.RemoveAt(i); }
+        }
+
+        // explosion shards (drift with the belt)
         for (int i = shards.Count - 1; i >= 0; i--)
         {
             var s = shards[i];
@@ -208,7 +269,7 @@ public class Bootstrap : MonoBehaviour
                 shards.RemoveAt(i);
                 continue;
             }
-            s.t.localPosition += s.v * dt;
+            s.t.localPosition += (s.v + Vector3.down * flow) * dt;
             s.v *= 1f - 2.5f * dt;
             s.t.Rotate(0f, 0f, s.spin * dt);
             float k = 1f - s.life / s.max;
@@ -227,26 +288,25 @@ public class Bootstrap : MonoBehaviour
         if (lives <= 0) state = State.GameOver;
     }
 
-    // All segments dead: next wave, more segments, faster tick.
+    // DISTANCE bar full: SECTOR CLEARED, next (harder) wave. The flight never stops.
     public void Win()
     {
         wave++;
-        tick = TickForWave(wave);
+        scroll = ScrollForWave(wave);
+        progress = 0f;
+        gateSpawned = false;
         waveBannerTime = Time.time;
-        mushrooms.ResetNormals(MushroomsForWave(wave));
-        centipede.Build(SegmentsForWave(wave));
-        if (wave >= 2) centipede.Build(Mathf.RoundToInt(SegmentsForWave(wave) * 0.6f), true);        // second, opposite corner
-        if (wave >= 4) centipede.Build(Mathf.RoundToInt(SegmentsForWave(wave) * 0.4f), false, true); // third, drops in top-middle
     }
+
+    public static void ScreenFlash(float a) { I.flashA = Mathf.Max(I.flashA, a); }
 
     public void Shake(float amount) { shake = Mathf.Max(shake, amount); }
     public void Kick(float amount) { fovKick = Mathf.Min(fovKick + amount, 8f); }
 
-    // ---- arena: side rails, back gate, outer floor, towers, horizon -------------
+    // ---- small helpers + explosion FX ------------------------------------------
     static Vector3 V(float x, float y, float z) => new Vector3(x, y, z);
     public static Color Dim(Color c, float k) => new Color(c.r * k, c.g * k, c.b * k, c.a);
     public static Color Fade(Color c, float k) => new Color(c.r, c.g, c.b, c.a * k);
-    public static float Depth(float y) => Mathf.Lerp(1f, 0.78f, Mathf.Clamp01(y / Rows));
 
     public static void Burst(Vector3 pos, Color c, int n, float speed = 7f)
     {
@@ -326,15 +386,22 @@ public class Bootstrap : MonoBehaviour
 
     public void ShowChain(int mult) { chainMult = mult; chainTime = Time.time; }
 
-    // expanding ring on the floor that ends at the blast radius
+    // expanding shockwave rings that end at the blast radius
     public static void BlastRing(Vector3 pos, float radius)
     {
         var go = new GameObject("BlastRing");
         go.transform.SetParent(I.root, false);
-        go.transform.localPosition = new Vector3(pos.x, pos.y, 0.47f);
+        go.transform.localPosition = new Vector3(pos.x, pos.y, 0f);
         float r0 = radius / (1f + 0.3f * 9f);
-        var lr = AddLine(go, Ring(32, r0, r0, Vector3.zero), new Color(0.8f, 1f, 1f), 0.08f, true, AddMat);
-        I.shards.Add(new Shard { t = go.transform, lr = lr, c = new Color(0.8f, 1f, 1f), v = Vector3.zero, spin = 0f, max = 0.3f });
+        Color wc = new Color(1f, 0.92f, 0.75f);
+        var lr = AddLine(go, Ring(32, r0, r0, Vector3.zero), wc, 0.12f, true, AddMat);
+        I.shards.Add(new Shard { t = go.transform, lr = lr, c = wc, v = Vector3.zero, spin = 0f, max = 0.3f });
+        // second ring standing upright, facing the camera
+        var go2 = new GameObject("BlastRing");
+        go2.transform.SetParent(I.root, false);
+        go2.transform.localPosition = go.transform.localPosition;
+        var lr2 = AddLine(go2, Ring(32, r0, r0, Vector3.zero, 1), wc, 0.08f, true, AddMat);
+        I.shards.Add(new Shard { t = go2.transform, lr = lr2, c = Color.white, v = Vector3.zero, spin = 0f, max = 0.25f });
     }
 
     // short jagged electric arc between two points
@@ -389,15 +456,35 @@ public class Bootstrap : MonoBehaviour
         if (state == State.Start)
         {
             big.fontSize = Mathf.RoundToInt(80 * sc);
-            Glow(new Rect(0, h * 0.36f, w, 100 * sc), "GALAXY BREAKOUT", big, cyan);
+            Glow(new Rect(0, h * 0.34f, w, 100 * sc), "GALAXY BREAKOUT", big, cyan);
+            Glow(new Rect(0, h * 0.34f + 92 * sc, w, 30 * sc), "ASTEROID BELT RUN", small, new Color(0.6f, 0.8f, 1f));
             float sb = Mathf.Repeat(Time.time, 1f) < 0.5f ? 1f : 0.15f; // slow blink, once per second
-            Glow(new Rect(0, h * 0.36f + 110 * sc, w, 30 * sc), "PRESS SPACE TO PLAY", small, new Color(1f, 1f, 1f, sb));
+            Glow(new Rect(0, h * 0.34f + 150 * sc, w, 30 * sc), "PRESS SPACE TO PLAY", small, new Color(1f, 1f, 1f, sb));
             return;
         }
 
+        if (flashA > 0f)
+        {
+            GUI.color = new Color(1f, 1f, 1f, flashA);
+            GUI.DrawTexture(new Rect(0, 0, w, h), Texture2D.whiteTexture);
+        }
         GUI.color = new Color(0f, 0.01f, 0.04f, 0.6f);
         GUI.DrawTexture(new Rect(0, 0, w, top + lh + 6f * sc), Texture2D.whiteTexture);
+        // DISTANCE bar under the HUD strip
+        float bw = w * 0.36f, bh = 10f * sc, bx = (w - bw) * 0.5f, by = top + lh + 14f * sc;
+        GUI.color = new Color(0.15f, 0.25f, 0.5f, 0.7f);
+        GUI.DrawTexture(new Rect(bx - 2, by - 2, bw + 4, bh + 4), Texture2D.whiteTexture);
+        GUI.color = new Color(0f, 0f, 0f, 0.8f);
+        GUI.DrawTexture(new Rect(bx, by, bw, bh), Texture2D.whiteTexture);
+        GUI.color = Color.Lerp(new Color(0.3f, 0.8f, 1f), Color.white, progress);
+        GUI.DrawTexture(new Rect(bx, by, bw * Mathf.Clamp01(progress), bh), Texture2D.whiteTexture);
         GUI.color = Color.white;
+        small.alignment = TextAnchor.MiddleRight;
+        Glow(new Rect(0, by - 8f * sc, bx - 12f * sc, bh + 16f * sc), "DISTANCE", small, new Color(0.6f, 0.8f, 1f));
+        small.alignment = TextAnchor.MiddleLeft;
+        Glow(new Rect(bx + bw + 12f * sc, by - 8f * sc, 200f * sc, bh + 16f * sc), Mathf.FloorToInt(Mathf.Clamp01(progress) * 100f) + "%", small, new Color(0.6f, 0.8f, 1f));
+        small.alignment = TextAnchor.MiddleCenter;
+        float below = by + bh + 10f * sc;
         hud.alignment = TextAnchor.UpperLeft;
         Glow(new Rect(24 * sc, top, 500, lh), "SCORE " + score.ToString("D6"), hud, cyan);
         hud.alignment = TextAnchor.UpperCenter;
@@ -405,10 +492,10 @@ public class Bootstrap : MonoBehaviour
         if (Time.time - chainTime < 1.2f)
         {
             float ca = Mathf.Clamp01((1.2f - (Time.time - chainTime)) / 0.4f);
-            Glow(new Rect(0, top + lh + 8f * sc, w, lh), "CHAIN x" + chainMult, hud, new Color(0.75f, 1f, 1f, ca));
+            Glow(new Rect(0, below, w, lh), "CHAIN x" + chainMult, hud, new Color(1f, 0.85f, 0.55f, ca));
         }
-        if (state == State.Playing && centipede != null)
-            Glow(new Rect(0, top + 2f * lh + 12f * sc, w, 24f * sc), "CHARGES: " + centipede.ChargesLeft(), small, new Color(0.75f, 1f, 1f, 0.9f));
+        if (state == State.Playing && trains != null)
+            Glow(new Rect(0, below + lh + 4f * sc, w, 24f * sc), "CHARGES: " + trains.ChargesLeft(), small, new Color(1f, 0.85f, 0.6f, 0.9f));
         hud.alignment = TextAnchor.UpperRight;
         Glow(new Rect(0, top, w - 24 * sc, lh), "LIVES " + Mathf.Max(lives, 0), hud, cyan);
 

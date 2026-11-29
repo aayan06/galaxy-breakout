@@ -5,7 +5,7 @@
 // underglow). Rolls when strafing, pitches moving up/down.
 // WASD/arrows move it smoothly inside the bottom player zone. Hold Space or
 // left mouse to fire twin shots (rate-limited) with fading trails. Bullets hit
-// centipede segments or damage mushrooms and despawn off the top.
+// rock trains or asteroids and despawn far ahead.
 // Death = shard explosion + shake; respawn after 1s with 2s blinking invuln.
 // ============================================================================
 using System.Collections.Generic;
@@ -230,9 +230,9 @@ public class Player : MonoBehaviour
             {
                 b.localPosition += Vector3.up * (step / sub);
                 Vector2 p = b.localPosition;
-                if (B.centipede.HitTest(p)) dead = true;
-                else if (B.mushrooms.Damage(Mathf.RoundToInt(p.x), Mathf.RoundToInt(p.y))) dead = true;
-                else if (p.y > Bootstrap.Rows) dead = true;
+                if (B.trains.HitTest(p)) dead = true;
+                else if (B.rocks.HitTest(p)) dead = true;
+                else if (p.y > Bootstrap.Rows + 6) dead = true;
             }
             if (dead)
             {
